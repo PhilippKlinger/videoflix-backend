@@ -1,3 +1,9 @@
 # Mail password committed in 2024. It has been rotated and no longer works;
 # the old commit stays in the history.
 813fa535d601219f7b5171bab95922d1fc50cb96:videoflix_api/videoflix_api/settings.py:generic-api-key:197
+
+# Older mail password in a commented-out block of settings.py (line 191,
+# commits 3f4fac0, b54b893, 5c3ec6d, 5f01cfa; removed in 813fa53). Host and
+# user there are placeholders. The password was rotated on 2026-10-31 and no
+# longer works; the history stays. gitleaks does not flag the commented-out
+# line, so there is no fingerprint to list here.

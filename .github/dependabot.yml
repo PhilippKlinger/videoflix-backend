@@ -15,6 +15,9 @@ updates:
     ignore:
       - dependency-name: "django"
         update-types: ["version-update:semver-major"]
+      # gunicorn majors wait until after the application phase (decision 2026-12-04)
+      - dependency-name: "gunicorn"
+        update-types: ["version-update:semver-major"]
 
   # Pinned action SHAs in .github/workflows
   - package-ecosystem: "github-actions"
@@ -25,6 +28,11 @@ updates:
       default-days: 14
     commit-message:
       prefix: "ci(deps)"
+    # init, analyze and upload-sarif must share one version, so update them together
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
 
   # Base image in backend.Dockerfile
   - package-ecosystem: "docker"

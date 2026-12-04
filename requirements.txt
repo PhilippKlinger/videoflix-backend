@@ -12,7 +12,7 @@ djangorestframework_simplejwt==5.5.1
 drf-yasg==1.21.18
 gunicorn==23.0.0
 inflection==0.5.1
-packaging==25.0
+packaging==26.3
 pillow==13.0.0
 psycopg2-binary==2.9.11
 PyJWT==2.15.1

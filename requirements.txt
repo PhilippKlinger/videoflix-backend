@@ -16,7 +16,7 @@ packaging==25.0
 pillow==13.0.0
 psycopg2-binary==2.9.11
 PyJWT==2.15.1
-python-dateutil==2.9.0.post0
+python-dateutil==4.0.0
 python-dotenv==1.2.4
 pytz==2026.5
 PyYAML==6.0.3

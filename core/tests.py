@@ -98,6 +98,25 @@ class MailEncryptionSettingsTests(SimpleTestCase):
                 self.assertEqual(self.load_switches(value), [False, False])
 
 
+class RendererSettingsTests(SimpleTestCase):
+    """The browsable API is a development tool: outside of debug mode the API answers with JSON only."""
+
+    def load_renderers(self, debug):
+        result = load_settings(
+            code="import json, core.settings as s; "
+            "print(json.dumps(s.REST_FRAMEWORK.get('DEFAULT_RENDERER_CLASSES')))",
+            DEBUG=debug,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_production_renders_json_only(self):
+        self.assertEqual(self.load_renderers("False"), ["rest_framework.renderers.JSONRenderer"])
+
+    def test_debug_mode_keeps_the_browsable_api(self):
+        self.assertIsNone(self.load_renderers("True"))
+
+
 class HealthEndpointTests(APITestCase):
     """
     /api/health/ for Docker and the edge proxy (VFX-31).

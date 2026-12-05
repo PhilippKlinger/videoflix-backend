@@ -1353,3 +1353,37 @@ class RefreshInactiveAccountTests(APITestCase):
         response = self.refresh()
         self.assertEqual(response.status_code, 401)
         self.assertNotIn("access_token", response.cookies)
+
+
+class RefreshWithoutRotationTests(APITestCase):
+    """
+    The refresh endpoint only issues a new access token. The refresh token itself is
+    neither replaced nor revoked: it stays valid until it expires.
+    """
+
+    def setUp(self):
+        cache.clear()
+        self.user = CustomUser.objects.create_user(
+            username="user", email="user@test.de", password="User123!", is_active=True
+        )
+        self.refresh_token = str(RefreshToken.for_user(self.user))
+
+    def refresh(self):
+        client = APIClient()
+        client.cookies["refresh_token"] = self.refresh_token
+        return client.post("/api/token/refresh/")
+
+    def test_refresh_sets_no_new_refresh_cookie(self):
+        response = self.refresh()
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("access_token", response.cookies)
+        self.assertNotIn("refresh_token", response.cookies)
+
+    def test_refresh_token_can_be_used_again(self):
+        self.assertEqual(self.refresh().status_code, 200)
+        self.assertEqual(self.refresh().status_code, 200)
+
+    def test_new_access_token_is_accepted(self):
+        client = APIClient()
+        client.cookies["access_token"] = self.refresh().cookies["access_token"].value
+        self.assertEqual(client.get("/api/me/").status_code, 200)

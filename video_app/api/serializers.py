@@ -44,9 +44,9 @@ class VideoSerializer(serializers.ModelSerializer):
         model = Video
         # video_file is upload-only: /media/ is not served and the path is internal (VFX-48).
         extra_kwargs = {"video_file": {"write_only": True}}
-        # Set by the conversion task only: processing, ready (at least one
+        # Set by the conversion task only. Status: processing, ready (at least one
         # resolution is playable, others may still convert) or failed.
-        read_only_fields = ["status"]
+        read_only_fields = ["status", "conversion_progress", "current_resolution"]
         fields = [
             "id",
             "created_at",

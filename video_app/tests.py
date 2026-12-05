@@ -813,6 +813,12 @@ class VideoOwnershipTests(APITestCase):
         self._upload(self.bob_client, "Spoofed", owner=self.alice.pk)
         self.assertEqual(Video.objects.get(title="Spoofed").owner, self.bob)
 
+    def test_conversion_fields_cannot_be_set_by_client(self):
+        self._upload(self.bob_client, "Spoofed", conversion_progress=100, current_resolution="1080p")
+        video = Video.objects.get(title="Spoofed")
+        self.assertEqual(video.conversion_progress, 0)
+        self.assertIsNone(video.current_resolution)
+
     # --- LIST ---
     def test_member_sees_standard_and_own_videos(self):
         response = self.alice_client.get("/api/video/")
@@ -894,6 +900,18 @@ class VideoOwnershipTests(APITestCase):
         self.alice_client.patch(f"/api/video/{self.alice_video.pk}/", {"owner": self.bob.pk})
         self.alice_video.refresh_from_db()
         self.assertEqual(self.alice_video.owner, self.alice)
+
+    def test_conversion_fields_cannot_be_changed_by_patch(self):
+        # Only the conversion task writes them; a client could otherwise fake a finished video.
+        response = self.alice_client.patch(
+            f"/api/video/{self.alice_video.pk}/",
+            {"conversion_progress": 100, "current_resolution": "1080p", "status": "ready"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.alice_video.refresh_from_db()
+        self.assertEqual(self.alice_video.conversion_progress, 0)
+        self.assertIsNone(self.alice_video.current_resolution)
+        self.assertEqual(self.alice_video.status, "processing")
 
     def test_patch_does_not_put_private_video_into_cache(self):
         self.alice_client.patch(f"/api/video/{self.alice_video.pk}/", {"title": "Renamed"})

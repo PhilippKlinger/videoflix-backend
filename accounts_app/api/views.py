@@ -36,6 +36,9 @@ class RegisterUserView(views.APIView):
     """
 
     permission_classes = [AllowAny]
+    # No authentication here: an old or expired cookie must not block the sign-up,
+    # and the mail limit counts per IP instead of per account.
+    authentication_classes = []
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "auth_mail"
 
@@ -61,6 +64,8 @@ class ActivateAccountView(views.APIView):
     """
 
     permission_classes = [AllowAny]
+    # No authentication here: an old or expired cookie must not block the activation.
+    authentication_classes = []
 
     def get(self, request, uid, token):
         try:
@@ -217,6 +222,9 @@ class RequestNewActivationLinkView(views.APIView):
     """
 
     permission_classes = [AllowAny]
+    # No authentication here: an old or expired cookie must not block the request,
+    # and the mail limit counts per IP instead of per account.
+    authentication_classes = []
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "auth_mail"
 
@@ -246,6 +254,9 @@ class PasswordResetRequestView(views.APIView):
     """
 
     permission_classes = [AllowAny]
+    # No authentication here: an old or expired cookie must not block the request,
+    # and the mail limit counts per IP instead of per account.
+    authentication_classes = []
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "auth_mail"
 
@@ -275,6 +286,8 @@ class PasswordResetConfirmView(views.APIView):
     """
 
     permission_classes = [AllowAny]
+    # No authentication here: an old or expired cookie must not block the reset.
+    authentication_classes = []
 
     def post(self, request, uid, token):
         try:
@@ -359,7 +372,9 @@ class LogoutView(views.APIView):
     API view to log out a user by clearing JWT cookies.
     """
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [AllowAny]
+    # No authentication here: the cookies are cleared even when the access cookie has expired.
+    authentication_classes = []
 
     def post(self, request):
         response = Response(

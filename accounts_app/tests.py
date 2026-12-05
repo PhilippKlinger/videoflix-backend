@@ -968,7 +968,95 @@ class CookieAndCsrfTests(APITestCase):
     def test_header_auth_needs_no_csrf_token(self):
         client = APIClient(enforce_csrf_checks=True)
         client.credentials(HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(self.user)}")
-        self.assertEqual(client.post("/api/logout/").status_code, 200)
+        response = client.delete("/api/delete-account/", {"confirm": True}, format="json")
+        self.assertEqual(response.status_code, 204)
+
+
+class StaleCookieTests(APITestCase):
+    """
+    Public account endpoints do not read the access cookie: an expired or broken one
+    must not block sign-up, activation, a password reset or the logout.
+    """
+
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        run_mail_jobs_inline(self)
+        self.user = CustomUser.objects.create_user(
+            username="stale", email="stale@test.de", password="Stale123!", is_active=True
+        )
+
+    def _stale_clients(self):
+        expired = AccessToken.for_user(self.user)
+        expired.set_exp(lifetime=-timedelta(minutes=1))
+        for name, cookie in [("expired", str(expired)), ("broken", "not-a-token")]:
+            client = APIClient()
+            client.cookies["access_token"] = cookie
+            yield name, client
+
+    def _give_code(self, user):
+        user.activation_code = "stalecode"
+        user.activation_code_expiry = timezone.now() + timedelta(hours=1)
+        user.save()
+        return base64.urlsafe_b64encode(str(user.pk).encode()).decode()
+
+    def test_stale_cookie_is_still_rejected_where_login_is_required(self):
+        for name, client in self._stale_clients():
+            with self.subTest(cookie=name):
+                self.assertEqual(client.get("/api/me/").status_code, 401)
+
+    def test_registration_works(self):
+        for name, client in self._stale_clients():
+            with self.subTest(cookie=name):
+                data = {
+                    "email": f"{name}@example.com",
+                    "password": "NeuUser123!",
+                    "confirmed_password": "NeuUser123!",
+                }
+                self.assertEqual(client.post("/api/register/", data, format="json").status_code, 201)
+
+    def test_activation_works(self):
+        for name, client in self._stale_clients():
+            with self.subTest(cookie=name):
+                user = CustomUser.objects.create_user(
+                    username=name, email=f"{name}@example.com", password="NeuUser123!", is_active=False
+                )
+                uid = self._give_code(user)
+                self.assertEqual(client.get(f"/api/activate/{uid}/stalecode/").status_code, 200)
+
+    def test_new_activation_link_works(self):
+        for name, client in self._stale_clients():
+            with self.subTest(cookie=name):
+                response = client.post(
+                    "/api/request-new-activation-link/", {"email": "nobody@test.de"}, format="json"
+                )
+                self.assertEqual(response.status_code, 200)
+
+    def test_password_reset_request_works(self):
+        for name, client in self._stale_clients():
+            with self.subTest(cookie=name):
+                response = client.post("/api/password_reset/", {"email": "nobody@test.de"}, format="json")
+                self.assertEqual(response.status_code, 200)
+
+    def test_password_reset_confirm_works(self):
+        for name, client in self._stale_clients():
+            with self.subTest(cookie=name):
+                uid = self._give_code(self.user)
+                response = client.post(
+                    f"/api/password_confirm/{uid}/stalecode/",
+                    {"new_password": "NewPw123!x", "confirm_password": "NewPw123!x"},
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 200)
+
+    def test_logout_clears_the_cookies(self):
+        for name, client in self._stale_clients():
+            with self.subTest(cookie=name):
+                response = client.post("/api/logout/")
+                self.assertEqual(response.status_code, 200)
+                for cookie in ["access_token", "refresh_token"]:
+                    self.assertEqual(response.cookies[cookie].value, "")
+                    self.assertEqual(response.cookies[cookie]["max-age"], 0)
 
 
 class ThrottlingTests(APITestCase):
@@ -1023,6 +1111,20 @@ class ThrottlingTests(APITestCase):
         for url, data in requests:
             with self.subTest(url=url):
                 self.assertEqual(self.client.post(url, data, format="json").status_code, 429)
+
+    def test_mail_limit_is_per_ip_even_with_a_login_cookie(self):
+        # A logged-in account must not get a counter of its own: demo accounts are free to start.
+        def reset_request_as(name):
+            user = CustomUser.objects.create_user(
+                username=name, email=f"{name}@test.de", password="pw", is_active=True
+            )
+            client = APIClient()
+            client.cookies["access_token"] = str(AccessToken.for_user(user))
+            return client.post("/api/password_reset/", {"email": "nobody@test.de"}, format="json")
+
+        for number in range(5):
+            self.assertEqual(reset_request_as(f"account{number}").status_code, 200)
+        self.assertEqual(reset_request_as("account5").status_code, 429)
 
 
 @override_settings(

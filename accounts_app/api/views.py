@@ -12,6 +12,7 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
+from django.contrib.auth.models import update_last_login
 from django.utils import timezone
 
 from accounts_app.models import DEMO_LIFETIME, MAX_ACTIVE_DEMOS, CustomUser
@@ -120,6 +121,7 @@ class CustomLoginCookieView(views.APIView):
         )
         if serializer.is_valid():
             user = serializer.validated_data["user"]
+            update_last_login(None, user)
             refresh = RefreshToken.for_user(user)
 
             response = Response(

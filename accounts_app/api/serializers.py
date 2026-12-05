@@ -6,7 +6,6 @@ import uuid
 from rest_framework import serializers
 from django.contrib.auth import authenticate
 from django.contrib.auth.password_validation import validate_password
-from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from accounts_app.models import CustomUser
 
 
@@ -50,15 +49,16 @@ class UserRegistrationSerializer(serializers.ModelSerializer):
         return user
 
 
-class CustomLoginCookieSerializer(TokenObtainPairSerializer):
+class CustomLoginCookieSerializer(serializers.Serializer):
     """
-    Serializer for login via email/password with JWT cookie support.
+    Serializer for login via email/password; the view sets the JWT cookies.
     """
 
-    username_field = "email"
+    email = serializers.CharField(write_only=True)
+    password = serializers.CharField(write_only=True)
 
     def validate(self, attrs):
-        email = attrs.get(self.username_field)
+        email = attrs.get("email")
         password = attrs.get("password")
 
         user = authenticate(
@@ -72,10 +72,7 @@ class CustomLoginCookieSerializer(TokenObtainPairSerializer):
                 "Please check your entries and try again."
             )
 
-        self.user = user
-        data = super().validate(attrs)
-        data["user"] = user
-        return data
+        return {"user": user}
 
 
 class PasswordResetRequestSerializer(serializers.Serializer):

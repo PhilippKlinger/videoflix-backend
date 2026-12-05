@@ -160,6 +160,23 @@ class AccountsIntegrationTests(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("access_token", response.cookies)
 
+    def test_login_records_the_login_time(self):
+        self.assertIsNone(self.user.last_login)
+        data = {"email": "user@test.de", "password": "User123!"}
+        self.assertEqual(self.client.post("/api/login/", data, format="json").status_code, 200)
+        self.user.refresh_from_db()
+        self.assertIsNotNone(self.user.last_login)
+
+    def test_login_checks_the_password_once(self):
+        # Every check hashes the password again, which is slow on purpose.
+        data = {"email": "user@test.de", "password": "User123!"}
+        with patch.object(
+            CustomUser, "check_password", autospec=True, side_effect=CustomUser.check_password
+        ) as check_password:
+            response = self.client.post("/api/login/", data, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(check_password.call_count, 1)
+
     def test_login_wrong_password(self):
         url = "/api/login/"
         data = {"email": "user@test.de", "password": "falsch"}

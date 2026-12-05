@@ -75,6 +75,29 @@ class ThrottleRateSettingsTests(SimpleTestCase):
         self.assertEqual(rates["login"], "5/min")
 
 
+class MailEncryptionSettingsTests(SimpleTestCase):
+    """EMAIL_USE_TLS and EMAIL_USE_SSL are read like every other switch, not only as "True"."""
+
+    def load_switches(self, value):
+        result = load_settings(
+            code="import json, core.settings as s; print(json.dumps([s.EMAIL_USE_TLS, s.EMAIL_USE_SSL]))",
+            EMAIL_USE_TLS=value,
+            EMAIL_USE_SSL=value,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_true_is_accepted_in_the_usual_spellings(self):
+        for value in ["True", "true", "1"]:
+            with self.subTest(value=value):
+                self.assertEqual(self.load_switches(value), [True, True])
+
+    def test_other_values_stay_off(self):
+        for value in ["False", "0", ""]:
+            with self.subTest(value=value):
+                self.assertEqual(self.load_switches(value), [False, False])
+
+
 class HealthEndpointTests(APITestCase):
     """
     /api/health/ for Docker and the edge proxy (VFX-31).

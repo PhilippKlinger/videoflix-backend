@@ -494,6 +494,14 @@ class DeleteOwnAccountTests(APITestCase):
                 self.assertEqual(response.status_code, 400)
                 self.assertTrue(CustomUser.objects.filter(pk=self.user.pk).exists())
 
+    def test_a_body_that_is_no_json_object_does_not_confirm(self):
+        for body in [[], [True], [{"confirm": True}], "true", True, 1]:
+            with self.subTest(body=body):
+                response = self.client.delete(self.url, body, format="json")
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data["detail"], "Please confirm account deletion.")
+                self.assertTrue(CustomUser.objects.filter(pk=self.user.pk).exists())
+
     def test_without_login_nothing_happens(self):
         response = APIClient().delete(self.url, {"confirm": True}, format="json")
         self.assertEqual(response.status_code, 401)
@@ -760,6 +768,15 @@ class EmailCaseTests(APITestCase):
                 cache.clear()
                 response = self.client.post("/api/request-new-activation-link/", data, format="json")
                 self.assertEqual(response.status_code, 200)
+        self.assertEqual(mail.outbox, [])
+
+    def test_new_link_with_a_body_that_is_no_json_object_is_rejected(self):
+        self._user("user@example.com", is_active=False)
+        for body in [[], ["user@example.com"], [{"email": "user@example.com"}], "user@example.com", 5]:
+            with self.subTest(body=body):
+                cache.clear()
+                response = self.client.post("/api/request-new-activation-link/", body, format="json")
+                self.assertEqual(response.status_code, 400)
         self.assertEqual(mail.outbox, [])
 
 

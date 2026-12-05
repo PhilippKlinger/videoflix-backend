@@ -1055,6 +1055,13 @@ class UploadValidationTests(APITestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("video_file", response.data)
 
+    def test_empty_file_value_is_rejected(self):
+        data = {"title": "Clip", "description": "d", "category": "Comedy", "video_file": ""}
+        response = self.member_client.post("/api/upload/", data, format="multipart")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("video_file", response.data)
+        self.mock_run.assert_not_called()
+
     # --- SIZE AND DURATION ---
     def test_file_over_50_mb_is_rejected_before_ffprobe(self):
         response = self._upload(content=b"0" * (50 * 1024 * 1024 + 1))

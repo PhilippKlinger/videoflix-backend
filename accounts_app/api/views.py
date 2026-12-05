@@ -229,6 +229,12 @@ class RequestNewActivationLinkView(views.APIView):
     throttle_scope = "auth_mail"
 
     def post(self, request):
+        # A JSON list or text has no fields to read.
+        if not isinstance(request.data, dict):
+            return Response(
+                {"detail": "Invalid data. Expected a JSON object."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         email = request.data.get("email")
         user = CustomUser.objects.find_by_email(email, is_active=False)
         if user and (
@@ -333,7 +339,8 @@ class DeleteAccountView(views.APIView):
 
     def delete(self, request):
         # Only the JSON boolean counts; a text like "false" is truthy and would delete for good.
-        if request.data.get("confirm") is not True:
+        # A JSON list or text has no fields to read and does not confirm either.
+        if not isinstance(request.data, dict) or request.data.get("confirm") is not True:
             return Response(
                 {"detail": "Please confirm account deletion."},
                 status=status.HTTP_400_BAD_REQUEST,

@@ -1,4 +1,3 @@
-import uuid
 from datetime import timedelta
 
 from django.contrib.auth.base_user import BaseUserManager
@@ -106,13 +105,6 @@ class CustomUser(AbstractUser):
     USERNAME_FIELD = "email"
     REQUIRED_FIELDS = []
     objects = CustomUserManager()
-
-    def generate_activation_code(self):
-        """
-        Generate a new activation code and set expiry (default 15 minutes).
-        """
-        self.activation_code = str(uuid.uuid4())
-        self.activation_code_expiry = timezone.now() + timedelta(minutes=15)
 
     @property
     def is_expired_demo(self):

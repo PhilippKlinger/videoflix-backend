@@ -75,6 +75,48 @@ class ThrottleRateSettingsTests(SimpleTestCase):
         self.assertEqual(rates["login"], "5/min")
 
 
+class MailEncryptionSettingsTests(SimpleTestCase):
+    """EMAIL_USE_TLS and EMAIL_USE_SSL are read like every other switch, not only as "True"."""
+
+    def load_switches(self, value):
+        result = load_settings(
+            code="import json, core.settings as s; print(json.dumps([s.EMAIL_USE_TLS, s.EMAIL_USE_SSL]))",
+            EMAIL_USE_TLS=value,
+            EMAIL_USE_SSL=value,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_true_is_accepted_in_the_usual_spellings(self):
+        for value in ["True", "true", "1"]:
+            with self.subTest(value=value):
+                self.assertEqual(self.load_switches(value), [True, True])
+
+    def test_other_values_stay_off(self):
+        for value in ["False", "0", ""]:
+            with self.subTest(value=value):
+                self.assertEqual(self.load_switches(value), [False, False])
+
+
+class RendererSettingsTests(SimpleTestCase):
+    """The browsable API is a development tool: outside of debug mode the API answers with JSON only."""
+
+    def load_renderers(self, debug):
+        result = load_settings(
+            code="import json, core.settings as s; "
+            "print(json.dumps(s.REST_FRAMEWORK.get('DEFAULT_RENDERER_CLASSES')))",
+            DEBUG=debug,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_production_renders_json_only(self):
+        self.assertEqual(self.load_renderers("False"), ["rest_framework.renderers.JSONRenderer"])
+
+    def test_debug_mode_keeps_the_browsable_api(self):
+        self.assertIsNone(self.load_renderers("True"))
+
+
 class HealthEndpointTests(APITestCase):
     """
     /api/health/ for Docker and the edge proxy (VFX-31).

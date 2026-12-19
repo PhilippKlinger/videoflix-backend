@@ -44,9 +44,9 @@ class VideoSerializer(serializers.ModelSerializer):
         model = Video
         # video_file is upload-only: /media/ is not served and the path is internal (VFX-48).
         extra_kwargs = {"video_file": {"write_only": True}}
-        # Set by the conversion task only: processing, ready (at least one
+        # Set by the conversion task only. Status: processing, ready (at least one
         # resolution is playable, others may still convert) or failed.
-        read_only_fields = ["status"]
+        read_only_fields = ["status", "conversion_progress", "current_resolution"]
         fields = [
             "id",
             "created_at",
@@ -87,6 +87,9 @@ class VideoSerializer(serializers.ModelSerializer):
         if self.instance is not None:
             # A replaced original would never be converted or deleted (VFX-48).
             raise serializers.ValidationError("The video file cannot be replaced.")
+        if value is None:
+            # An empty form value arrives as None, not as a file.
+            raise serializers.ValidationError("This field is required.")
         ext = value.name.split(".")[-1].lower()
         if ext not in ALLOWED_UPLOAD_EXTENSIONS:
             raise serializers.ValidationError("Only MP4 or MOV files are allowed.")

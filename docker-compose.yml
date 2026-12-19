@@ -1,7 +1,7 @@
 services:
 
   db:
-    image: postgres:18
+    image: postgres:18.7
     container_name: videoflix_database
     environment:
       POSTGRES_DB: ${DB_NAME}
@@ -9,12 +9,22 @@ services:
       POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set}
     volumes:
       - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   redis:
-    image: redis:latest
+    image: redis:8.12.0-alpine
     container_name: videoflix_redis
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   mailpit:
     # Dev profile: catches all mails, web UI and API at http://localhost:8025
@@ -39,11 +49,14 @@ services:
       - videoflix_media:/app/media
       - videoflix_static:/app/static
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
-      - db
-      - redis
-      - mailpit
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
 
   worker:
     # Dev profile: RQ worker for the video conversion, same image and code as web
@@ -60,8 +73,10 @@ services:
       - .:/app
       - videoflix_media:/app/media
     depends_on:
-      - db
-      - redis
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
   mail-worker:
     # Dev profile: RQ worker for account mails, sends to Mailpit
@@ -77,9 +92,12 @@ services:
     volumes:
       - .:/app
     depends_on:
-      - db
-      - redis
-      - mailpit
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
 
   web-prod:
     # Prod profile: local check of the production image (the server uses videoflix-deploy)
@@ -93,10 +111,12 @@ services:
     volumes:
       - videoflix_media:/app/media
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
-      - db
-      - redis
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
   worker-prod:
     profiles: ["prod"]
@@ -109,8 +129,10 @@ services:
     volumes:
       - videoflix_media:/app/media
     depends_on:
-      - db
-      - redis
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
   mail-worker-prod:
     profiles: ["prod"]
@@ -121,8 +143,10 @@ services:
     env_file: .env
     container_name: videoflix_mail_worker_prod
     depends_on:
-      - db
-      - redis
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
 volumes:
   postgres_data:

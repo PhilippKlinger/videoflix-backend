@@ -12,6 +12,7 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
+from django.contrib.auth.models import update_last_login
 from django.utils import timezone
 
 from accounts_app.models import DEMO_LIFETIME, MAX_ACTIVE_DEMOS, CustomUser
@@ -36,6 +37,9 @@ class RegisterUserView(views.APIView):
     """
 
     permission_classes = [AllowAny]
+    # No authentication here: an old or expired cookie must not block the sign-up,
+    # and the mail limit counts per IP instead of per account.
+    authentication_classes = []
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "auth_mail"
 
@@ -61,6 +65,8 @@ class ActivateAccountView(views.APIView):
     """
 
     permission_classes = [AllowAny]
+    # No authentication here: an old or expired cookie must not block the activation.
+    authentication_classes = []
 
     def get(self, request, uid, token):
         try:
@@ -115,6 +121,7 @@ class CustomLoginCookieView(views.APIView):
         )
         if serializer.is_valid():
             user = serializer.validated_data["user"]
+            update_last_login(None, user)
             refresh = RefreshToken.for_user(user)
 
             response = Response(
@@ -217,10 +224,19 @@ class RequestNewActivationLinkView(views.APIView):
     """
 
     permission_classes = [AllowAny]
+    # No authentication here: an old or expired cookie must not block the request,
+    # and the mail limit counts per IP instead of per account.
+    authentication_classes = []
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "auth_mail"
 
     def post(self, request):
+        # A JSON list or text has no fields to read.
+        if not isinstance(request.data, dict):
+            return Response(
+                {"detail": "Invalid data. Expected a JSON object."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         email = request.data.get("email")
         user = CustomUser.objects.find_by_email(email, is_active=False)
         if user and (
@@ -246,6 +262,9 @@ class PasswordResetRequestView(views.APIView):
     """
 
     permission_classes = [AllowAny]
+    # No authentication here: an old or expired cookie must not block the request,
+    # and the mail limit counts per IP instead of per account.
+    authentication_classes = []
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "auth_mail"
 
@@ -275,6 +294,8 @@ class PasswordResetConfirmView(views.APIView):
     """
 
     permission_classes = [AllowAny]
+    # No authentication here: an old or expired cookie must not block the reset.
+    authentication_classes = []
 
     def post(self, request, uid, token):
         try:
@@ -320,7 +341,8 @@ class DeleteAccountView(views.APIView):
 
     def delete(self, request):
         # Only the JSON boolean counts; a text like "false" is truthy and would delete for good.
-        if request.data.get("confirm") is not True:
+        # A JSON list or text has no fields to read and does not confirm either.
+        if not isinstance(request.data, dict) or request.data.get("confirm") is not True:
             return Response(
                 {"detail": "Please confirm account deletion."},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -359,7 +381,9 @@ class LogoutView(views.APIView):
     API view to log out a user by clearing JWT cookies.
     """
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [AllowAny]
+    # No authentication here: the cookies are cleared even when the access cookie has expired.
+    authentication_classes = []
 
     def post(self, request):
         response = Response(

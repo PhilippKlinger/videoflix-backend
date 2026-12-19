@@ -6,7 +6,6 @@ import base64
 import uuid
 from datetime import timedelta
 from django.utils import timezone
-from django.urls import reverse
 from django.conf import settings
 from django.core.mail import EmailMultiAlternatives
 from django.template.loader import render_to_string
@@ -78,13 +77,6 @@ def send_password_reset_email(user):
     msg = EmailMultiAlternatives(subject, "", from_email, to_email)
     msg.attach_alternative(html_content, "text/html")
     msg.send()
-
-
-def encode_uid(user):
-    """
-    Encode user ID as a base64 string for use in URLs.
-    """
-    return base64.urlsafe_b64encode(str(user.pk).encode()).decode()
 
 
 def is_admin(user):

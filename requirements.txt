@@ -1,4 +1,4 @@
-asgiref==3.10.0
+asgiref==3.13.0
 click==8.3.0
 colorama==0.4.6
 croniter==6.2.4

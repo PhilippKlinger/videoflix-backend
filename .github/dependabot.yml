@@ -15,8 +15,16 @@ updates:
     ignore:
       - dependency-name: "django"
         update-types: ["version-update:semver-major"]
-      # gunicorn majors wait until after the application phase (decision 2026-12-04)
+      # Runtime majors wait until after the application phase (decision 2026-12-04)
       - dependency-name: "gunicorn"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "django-rq"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "croniter"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "python-dateutil"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "packaging"
         update-types: ["version-update:semver-major"]
 
   # Pinned action SHAs in .github/workflows

@@ -20,7 +20,6 @@ __pycache__
 .pytest_cache
 .coverage
 htmlcov
-test-coverage-results.txt
 
 # Editor settings
 .vscode

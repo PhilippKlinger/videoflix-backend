@@ -16,6 +16,7 @@ from django.core.cache import cache
 from django.db import connection
 from django.test import TransactionTestCase, override_settings
 from django.urls import reverse
+from django_redis.exceptions import ConnectionInterrupted
 from rest_framework.test import APIClient, APITestCase
 from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
@@ -25,9 +26,19 @@ from django.utils import timezone
 from django.contrib.auth.models import AnonymousUser
 from django.test import TestCase
 from accounts_app.api.tasks import deliver_activation_email, deliver_password_reset_email
+from accounts_app.api.tokens import issue
 from accounts_app.api.utils import is_admin
 from core.admin_login import AdminLoginThrottle
 from video_app.models import Video, VideoProgress, VideoResolution
+
+
+def older_session(user, **lifetime):
+    """
+    Refresh token of a session that started 25 minutes ago, when the access token runs out.
+    """
+    token = issue(user, **lifetime)
+    token.set_iat(at_time=timezone.now() - timedelta(minutes=25))
+    return token
 
 
 def run_mail_jobs_inline(test_case):
@@ -1406,7 +1417,7 @@ class RefreshRotationTests(APITestCase):
         self.user = CustomUser.objects.create_user(
             username="user", email="user@test.de", password="User123!", is_active=True
         )
-        self.refresh_token = str(RefreshToken.for_user(self.user))
+        self.refresh_token = str(older_session(self.user))
 
     def refresh(self, token=None):
         client = APIClient()
@@ -1433,8 +1444,7 @@ class RefreshRotationTests(APITestCase):
         self.assertEqual(self.refresh(cookies["refresh_token"].value).status_code, 200)
 
     def test_rotation_does_not_extend_the_session(self):
-        old = RefreshToken.for_user(self.user)
-        old.set_exp(lifetime=timedelta(hours=1))
+        old = older_session(self.user, lifetime=timedelta(hours=1))
         cookie = self.refresh(str(old)).cookies["refresh_token"]
         self.assertEqual(RefreshToken(cookie.value)["exp"], old["exp"])
         self.assertAlmostEqual(cookie["max-age"], 3600, delta=5)
@@ -1454,6 +1464,44 @@ class RefreshRotationTests(APITestCase):
         self.assertEqual(
             first.cookies["refresh_token"].value, second.cookies["refresh_token"].value
         )
+
+    def test_fresh_token_is_kept(self):
+        # Otherwise a script could add rows to the token list with every request.
+        fresh = str(issue(self.user))
+        rows = OutstandingToken.objects.count()
+        response = self.refresh(fresh)
+        self.assertEqual(response.cookies["refresh_token"].value, fresh)
+        self.assertIn("access_token", response.cookies)
+        self.assertEqual(OutstandingToken.objects.count(), rows)
+        self.logout(fresh)
+        self.assertEqual(self.refresh(fresh).status_code, 401)
+
+    def test_refresh_works_without_the_cache(self):
+        for method in ["set", "get"]:
+            with self.subTest(method=method), patch(
+                f"accounts_app.api.tokens.cache.{method}", side_effect=ConnectionInterrupted(None)
+            ):
+                token = str(older_session(self.user))
+                self.assertEqual(self.refresh(token).status_code, 200)
+                self.assertEqual(self.logout(token).status_code, 200)
+
+    def test_database_holds_no_usable_token(self):
+        self.refresh()
+        self.client.post(
+            "/api/login/", {"email": "user@test.de", "password": "User123!"}, format="json"
+        )
+        active = OutstandingToken.objects.filter(blacklistedtoken=None)
+        self.assertEqual(active.count(), 2)
+        self.assertEqual(set(active.values_list("token", flat=True)), {""})
+
+    def test_demo_session_ends_with_the_demo(self):
+        start = self.client.post("/api/demo/", {}, format="json")
+        token = RefreshToken(start.cookies["refresh_token"].value)
+        lifetime = token["exp"] - timezone.now().timestamp()
+        self.assertAlmostEqual(lifetime, 2 * 60 * 60, delta=5)
+        token.set_iat(at_time=timezone.now() - timedelta(minutes=25))
+        renewed = self.refresh(str(token)).cookies["refresh_token"]
+        self.assertAlmostEqual(renewed["max-age"], 2 * 60 * 60, delta=5)
 
     def test_token_from_before_the_blacklist_still_works(self):
         # Sessions started before the deploy have no row in the token list.
@@ -1502,7 +1550,7 @@ class RefreshRotationTests(APITestCase):
             self.assertEqual(self.logout(self.refresh_token).status_code, 200)
 
     def test_logout_leaves_other_sessions_alone(self):
-        other = str(RefreshToken.for_user(self.user))
+        other = str(older_session(self.user))
         self.logout(self.refresh_token)
         self.assertEqual(self.refresh(other).status_code, 200)
 
@@ -1531,7 +1579,7 @@ class RefreshDatabaseTests(TransactionTestCase):
         self.user = CustomUser.objects.create_user(
             username="user", email="user@test.de", password="User123!", is_active=True
         )
-        self.refresh_token = str(RefreshToken.for_user(self.user))
+        self.refresh_token = str(older_session(self.user))
 
     def test_parallel_refreshes_all_succeed_with_one_successor(self):
         tabs = 6

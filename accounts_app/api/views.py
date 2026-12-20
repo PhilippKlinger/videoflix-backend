@@ -11,7 +11,6 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework_simplejwt.exceptions import TokenError
-from rest_framework_simplejwt.tokens import RefreshToken
 from django.contrib.auth.models import update_last_login
 from django.utils import timezone
 
@@ -23,7 +22,7 @@ from .serializers import (
     PasswordResetSerializer,
 )
 from .tasks import queue_activation_email, queue_password_reset_email
-from .tokens import PresentedRefreshToken, renew, revoke
+from .tokens import PresentedRefreshToken, issue, renew, revoke
 from .utils import (
     generate_activation_code,
     is_admin,
@@ -123,7 +122,7 @@ class CustomLoginCookieView(views.APIView):
         if serializer.is_valid():
             user = serializer.validated_data["user"]
             update_last_login(None, user)
-            refresh = RefreshToken.for_user(user)
+            refresh = issue(user)
 
             response = Response(
                 {"detail": "login successfully"}, status=status.HTTP_200_OK
@@ -164,7 +163,7 @@ class DemoStartView(views.APIView):
         user = CustomUser.objects.create_user(
             username=email, email=email, password=None, is_active=True, is_demo=True
         )
-        refresh = RefreshToken.for_user(user)
+        refresh = issue(user, lifetime=DEMO_LIFETIME)
         response = Response({"detail": "demo started"}, status=status.HTTP_201_CREATED)
         lifetime = int(DEMO_LIFETIME.total_seconds())
         set_jwt_cookie(response, "access_token", str(refresh.access_token), min(60 * 25, lifetime))
@@ -176,7 +175,7 @@ class DemoStartView(views.APIView):
 class CustomLoginCookieRefreshView(views.APIView):
     """
     API view to refresh the access token using the refresh token from the cookies.
-    The refresh token is replaced as well; the old one is revoked.
+    An older refresh token is replaced as well and then revoked.
     """
 
     permission_classes = [AllowAny]

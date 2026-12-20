@@ -25,7 +25,8 @@ def load_settings(code="import core.settings", **overrides):
     """
     env = {**os.environ, "SECRET_KEY": "test-only-key", "DB_PASSWORD": "test-only-password"}
     env.update(overrides)
-    return subprocess.run(
+    # Runs this interpreter with code from the tests only.
+    return subprocess.run(  # noqa: S603
         [sys.executable, "-c", code],
         cwd=BASE_DIR,
         env=env,

@@ -196,7 +196,8 @@ def _run_ffprobe(input_path):
     Run ffprobe and return its JSON output, or None on any error.
     """
     try:
-        result = subprocess.run(
+        # Argument list without a shell; the path is set by the server.
+        result = subprocess.run(  # noqa: S603
             get_ffprobe_command(input_path), capture_output=True, text=True, timeout=30
         )
     except (OSError, subprocess.TimeoutExpired):

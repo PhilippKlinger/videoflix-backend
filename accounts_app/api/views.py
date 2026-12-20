@@ -23,6 +23,7 @@ from .serializers import (
     PasswordResetSerializer,
 )
 from .tasks import queue_activation_email, queue_password_reset_email
+from .tokens import PresentedRefreshToken, renew, revoke
 from .utils import (
     generate_activation_code,
     is_admin,
@@ -174,7 +175,8 @@ class DemoStartView(views.APIView):
 
 class CustomLoginCookieRefreshView(views.APIView):
     """
-    API view to refresh access token using a refresh token from cookies.
+    API view to refresh the access token using the refresh token from the cookies.
+    The refresh token is replaced as well; the old one is revoked.
     """
 
     permission_classes = [AllowAny]
@@ -191,7 +193,7 @@ class CustomLoginCookieRefreshView(views.APIView):
             )
 
         try:
-            refresh = RefreshToken(refresh_token)
+            refresh = PresentedRefreshToken(refresh_token)
             # The token stays valid after deactivation, so the account is checked here (VFX-53).
             # Rollback leftover: rows of the old soft delete stay dead (see CustomUser.is_soft_deleted).
             if not CustomUser.objects.filter(
@@ -201,13 +203,20 @@ class CustomLoginCookieRefreshView(views.APIView):
                     {"detail": "Invalid or expired refresh token."},
                     status=status.HTTP_401_UNAUTHORIZED,
                 )
-            access_token = str(refresh.access_token)
+            refresh = renew(refresh)
+            if refresh is None:
+                return Response(
+                    {"detail": "Invalid or expired refresh token."},
+                    status=status.HTTP_401_UNAUTHORIZED,
+                )
 
             response = Response(
                 {"message": "access token refreshed"}, status=status.HTTP_200_OK
             )
 
-            set_jwt_cookie(response, "access_token", access_token, 60 * 25)
+            set_jwt_cookie(response, "access_token", str(refresh.access_token), 60 * 25)
+            remaining = refresh["exp"] - int(timezone.now().timestamp())
+            set_jwt_cookie(response, "refresh_token", str(refresh), remaining)
 
             return response
 
@@ -378,7 +387,7 @@ class HardDeleteAccountView(views.APIView):
 
 class LogoutView(views.APIView):
     """
-    API view to log out a user by clearing JWT cookies.
+    API view to log out a user: revokes the refresh token and clears the JWT cookies.
     """
 
     permission_classes = [AllowAny]
@@ -386,6 +395,11 @@ class LogoutView(views.APIView):
     authentication_classes = []
 
     def post(self, request):
+        try:
+            revoke(PresentedRefreshToken(request.COOKIES.get("refresh_token", "")))
+        except TokenError:
+            # Missing, broken or expired: nothing to revoke, the logout still succeeds.
+            pass
         response = Response(
             {"detail": "Logged out successfully."}, status=status.HTTP_200_OK
         )

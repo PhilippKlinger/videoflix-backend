@@ -12,19 +12,19 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework_simplejwt.exceptions import TokenError
-from django.contrib.auth.models import update_last_login
 from django.db import Error as DatabaseError, transaction
 from django.utils import timezone
 
 from accounts_app.models import DEMO_LIFETIME, MAX_ACTIVE_DEMOS, CustomUser
 from .serializers import (
+    LOGIN_FAILED,
     CustomLoginCookieSerializer,
     UserRegistrationSerializer,
     PasswordResetRequestSerializer,
     PasswordResetSerializer,
 )
 from .tasks import queue_activation_email, queue_password_reset_email
-from .tokens import PresentedRefreshToken, issue, renew, revoke, revoke_all
+from .tokens import PresentedRefreshToken, issue, issue_after_login, renew, revoke, revoke_all
 from .utils import (
     generate_activation_code,
     is_admin,
@@ -124,9 +124,11 @@ class CustomLoginCookieView(views.APIView):
             data=request.data, context={"request": request}
         )
         if serializer.is_valid():
-            user = serializer.validated_data["user"]
-            update_last_login(None, user)
-            refresh = issue(user)
+            refresh = issue_after_login(serializer.validated_data["user"])
+            if refresh is None:
+                return Response(
+                    {"non_field_errors": [LOGIN_FAILED]}, status=status.HTTP_400_BAD_REQUEST
+                )
 
             response = Response(
                 {"detail": "login successfully"}, status=status.HTTP_200_OK
@@ -289,7 +291,8 @@ class PasswordResetRequestView(views.APIView):
                 user.activation_code, user.activation_code_expiry = (
                     generate_activation_code()
                 )
-                user.save()
+                # Only the code: a reset finished meanwhile must keep its new password.
+                user.save(update_fields=["activation_code", "activation_code_expiry"])
                 queue_password_reset_email(user)
             return Response(
                 {
@@ -314,7 +317,9 @@ class PasswordResetConfirmView(views.APIView):
     def post(self, request, uid, token):
         try:
             return self._reset(request, uid, token)
-        except Exception:
+        except Exception as error:
+            if isinstance(error, DatabaseError):
+                logger.exception("Password reset failed, nothing was changed.")
             return Response(
                 {"detail": "Invalid or expired reset link."},
                 status=status.HTTP_400_BAD_REQUEST,

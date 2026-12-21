@@ -5,6 +5,7 @@ Issue, rotation and revocation of refresh tokens (VFX-45).
 import logging
 from datetime import timedelta
 
+from django.contrib.auth.models import update_last_login
 from django.core.cache import cache
 from django.db import transaction
 from django.utils import timezone
@@ -47,6 +48,22 @@ def issue(user, lifetime=None):
         token.set_exp(lifetime=lifetime)
     _record(token)
     return token
+
+
+def issue_after_login(user):
+    """
+    Return a refresh token for an account whose password was just checked, or None if the
+    password was reset meanwhile. Without this check a login with the old password could
+    overtake revoke_all().
+    """
+    with transaction.atomic():
+        unchanged = CustomUser.objects.select_for_update().filter(
+            pk=user.pk, password=user.password, is_active=True
+        )
+        if unchanged.first() is None:
+            return None
+        update_last_login(None, user)
+        return issue(user)
 
 
 def renew(presented):

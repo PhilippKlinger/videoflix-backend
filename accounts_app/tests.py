@@ -23,11 +23,12 @@ from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 from rest_framework import status
 from accounts_app.models import CustomUser
 from django.utils import timezone
+from django.contrib.auth import authenticate
 from django.contrib.auth.models import AnonymousUser
 from django.test import TestCase
 from accounts_app.api.tasks import deliver_activation_email, deliver_password_reset_email
 from accounts_app.api.tokens import issue
-from accounts_app.api.utils import is_admin
+from accounts_app.api.utils import generate_activation_code, is_admin
 from core.admin_login import AdminLoginThrottle
 from video_app.models import Video, VideoProgress, VideoResolution
 
@@ -1641,6 +1642,42 @@ class RefreshRotationTests(APITestCase):
         )
         self.assertEqual(self.refresh(login.cookies["refresh_token"].value).status_code, 200)
 
+    def _login(self, password):
+        return APIClient().post(
+            "/api/login/", {"email": "user@test.de", "password": password}, format="json"
+        )
+
+    def test_login_overtaken_by_a_password_reset_is_rejected(self):
+        # The old password was still right when it was checked.
+        def check_then_reset(**kwargs):
+            user = authenticate(**kwargs)
+            give_reset_code(self.user)
+            self.assertEqual(confirm_password_reset(self.user).status_code, 200)
+            return user
+
+        with patch("accounts_app.api.serializers.authenticate", check_then_reset):
+            response = self._login("User123!")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json(), self._login("wrong").json())
+        self.assertNotIn("refresh_token", response.cookies)
+        self.assertFalse(OutstandingToken.objects.filter(blacklistedtoken=None).exists())
+
+    def test_new_reset_mail_does_not_bring_back_the_old_password(self):
+        # The request has read the account before the reset and saves it afterwards.
+        def reset_then_code():
+            give_reset_code(self.user)
+            self.assertEqual(confirm_password_reset(self.user).status_code, 200)
+            return generate_activation_code()
+
+        run_mail_jobs_inline(self)
+        with patch("accounts_app.api.views.generate_activation_code", reset_then_code):
+            response = APIClient().post(
+                "/api/password_reset/", {"email": "user@test.de"}, format="json"
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self._login("User123!").status_code, 400)
+        self.assertEqual(self._login("NewPw123!").status_code, 200)
+
     def test_failed_password_reset_keeps_the_sessions(self):
         for name, password, expires_in in [
             ("weak password", "1", timedelta(hours=1)),
@@ -1654,7 +1691,9 @@ class RefreshRotationTests(APITestCase):
 
     def test_password_stays_if_the_sessions_cannot_be_ended(self):
         give_reset_code(self.user)
-        with patch("accounts_app.api.views.revoke_all", side_effect=OperationalError):
+        with patch(
+            "accounts_app.api.views.revoke_all", side_effect=OperationalError
+        ), self.assertLogs("accounts_app.api.views", "ERROR"):
             self.assertEqual(confirm_password_reset(self.user).status_code, 400)
         self.user.refresh_from_db()
         self.assertTrue(self.user.check_password("User123!"))

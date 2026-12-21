@@ -49,6 +49,9 @@ class UserRegistrationSerializer(serializers.ModelSerializer):
         return user
 
 
+LOGIN_FAILED = "Please check your entries and try again."
+
+
 class CustomLoginCookieSerializer(serializers.Serializer):
     """
     Serializer for login via email/password; the view sets the JWT cookies.
@@ -68,9 +71,7 @@ class CustomLoginCookieSerializer(serializers.Serializer):
         )
 
         if not user or not user.is_active:
-            raise serializers.ValidationError(
-                "Please check your entries and try again."
-            )
+            raise serializers.ValidationError(LOGIN_FAILED)
 
         return {"user": user}
 

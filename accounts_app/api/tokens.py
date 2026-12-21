@@ -5,6 +5,7 @@ Issue, rotation and revocation of refresh tokens (VFX-45).
 import logging
 from datetime import timedelta
 
+from django.contrib.auth.models import update_last_login
 from django.core.cache import cache
 from django.db import transaction
 from django.utils import timezone
@@ -49,6 +50,22 @@ def issue(user, lifetime=None):
     return token
 
 
+def issue_after_login(user):
+    """
+    Return a refresh token for an account whose password was just checked, or None if the
+    password was reset meanwhile. Without this check a login with the old password could
+    overtake revoke_all().
+    """
+    with transaction.atomic():
+        unchanged = CustomUser.objects.select_for_update().filter(
+            pk=user.pk, password=user.password, is_active=True
+        )
+        if unchanged.first() is None:
+            return None
+        update_last_login(None, user)
+        return issue(user)
+
+
 def renew(presented):
     """
     Return the refresh token to go on with, or None if the presented one is revoked
@@ -84,11 +101,24 @@ def revoke(presented):
                 _blacklist(successor)
 
 
+def revoke_all(user):
+    """
+    Revoke every refresh token of an account, after a password reset. Call it in a transaction
+    that holds the lock on the account row, so no refresh adds a successor meanwhile.
+    Not covered: an access token stays valid for up to 25 minutes, and a session from before
+    the token list has no row until its first refresh.
+    """
+    active = OutstandingToken.objects.filter(
+        user=user, blacklistedtoken=None, expires_at__gt=timezone.now()
+    )
+    BlacklistedToken.objects.bulk_create([BlacklistedToken(token=row) for row in active])
+
+
 def _lock_account(token):
     """
     Return whether the account of a token exists, and lock it until the transaction ends.
-    Refresh, logout and account deletion take turns this way: a deletion neither fails on a
-    row added meanwhile nor leaves one behind.
+    Refresh, logout, password reset and account deletion take turns this way: a deletion
+    neither fails on a row added meanwhile nor leaves one behind.
     """
     accounts = CustomUser.objects.select_for_update().filter(pk=token[api_settings.USER_ID_CLAIM])
     return accounts.first() is not None

@@ -5,6 +5,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from importlib import import_module
 from io import StringIO
 from threading import Barrier
 from unittest import skipUnless
@@ -22,11 +23,12 @@ from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 from rest_framework import status
 from accounts_app.models import CustomUser
 from django.utils import timezone
+from django.contrib.auth import authenticate
 from django.contrib.auth.models import AnonymousUser
 from django.test import TestCase
 from accounts_app.api.tasks import deliver_activation_email, deliver_password_reset_email
 from accounts_app.api.tokens import issue
-from accounts_app.api.utils import is_admin
+from accounts_app.api.utils import generate_activation_code, is_admin
 from core.admin_login import AdminLoginThrottle
 from video_app.models import Video, VideoProgress, VideoResolution
 
@@ -48,6 +50,24 @@ def older_session(user, **lifetime):
     token = issue(user, **lifetime)
     token.set_iat(at_time=timezone.now() - timedelta(minutes=25))
     return token
+
+
+def give_reset_code(user, expires_in=timedelta(hours=1)):
+    CustomUser.objects.filter(pk=user.pk).update(
+        activation_code="resetcode", activation_code_expiry=timezone.now() + expires_in
+    )
+
+
+def confirm_password_reset(user, password="NewPw123!"):
+    """
+    Send the form behind the reset link from the mail.
+    """
+    uid = base64.urlsafe_b64encode(str(user.pk).encode()).decode()
+    return APIClient().post(
+        f"/api/password_confirm/{uid}/resetcode/",
+        {"new_password": password, "confirm_password": password},
+        format="json",
+    )
 
 
 def run_mail_jobs_inline(test_case):
@@ -1583,6 +1603,101 @@ class RefreshRotationTests(APITestCase):
         self.assertEqual(OutstandingToken.objects.get().token, "")
         self.assertEqual(self.refresh().status_code, 401)
 
+    # --- PASSWORD RESET ---
+    def test_password_reset_ends_every_session(self):
+        sessions = {
+            "this device": self.refresh_token,
+            "second device": str(older_session(self.user)),
+            "just logged in": str(issue(self.user)),
+        }
+        give_reset_code(self.user)
+        self.assertEqual(confirm_password_reset(self.user).status_code, 200)
+        for name, token in sessions.items():
+            with self.subTest(session=name):
+                response = self.refresh(token)
+                self.assertEqual(response.status_code, 401)
+                self.assertNotIn("access_token", response.cookies)
+
+    def test_password_reset_closes_the_grace_period(self):
+        successor = self.refresh().cookies["refresh_token"].value
+        give_reset_code(self.user)
+        confirm_password_reset(self.user)
+        self.assertEqual(self.refresh(self.refresh_token).status_code, 401)
+        self.assertEqual(self.refresh(successor).status_code, 401)
+
+    def test_password_reset_leaves_other_accounts_alone(self):
+        other = CustomUser.objects.create_user(
+            username="other", email="other@test.de", password="User123!", is_active=True
+        )
+        token = str(older_session(other))
+        give_reset_code(self.user)
+        self.assertEqual(confirm_password_reset(self.user).status_code, 200)
+        self.assertEqual(self.refresh(token).status_code, 200)
+
+    def test_login_after_a_password_reset_starts_a_new_session(self):
+        give_reset_code(self.user)
+        confirm_password_reset(self.user)
+        login = self.client.post(
+            "/api/login/", {"email": "user@test.de", "password": "NewPw123!"}, format="json"
+        )
+        self.assertEqual(self.refresh(login.cookies["refresh_token"].value).status_code, 200)
+
+    def _login(self, password):
+        return APIClient().post(
+            "/api/login/", {"email": "user@test.de", "password": password}, format="json"
+        )
+
+    def test_login_overtaken_by_a_password_reset_is_rejected(self):
+        # The old password was still right when it was checked.
+        def check_then_reset(**kwargs):
+            user = authenticate(**kwargs)
+            give_reset_code(self.user)
+            self.assertEqual(confirm_password_reset(self.user).status_code, 200)
+            return user
+
+        with patch("accounts_app.api.serializers.authenticate", check_then_reset):
+            response = self._login("User123!")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json(), self._login("wrong").json())
+        self.assertNotIn("refresh_token", response.cookies)
+        self.assertFalse(OutstandingToken.objects.filter(blacklistedtoken=None).exists())
+
+    def test_new_reset_mail_does_not_bring_back_the_old_password(self):
+        # The request has read the account before the reset and saves it afterwards.
+        def reset_then_code():
+            give_reset_code(self.user)
+            self.assertEqual(confirm_password_reset(self.user).status_code, 200)
+            return generate_activation_code()
+
+        run_mail_jobs_inline(self)
+        with patch("accounts_app.api.views.generate_activation_code", reset_then_code):
+            response = APIClient().post(
+                "/api/password_reset/", {"email": "user@test.de"}, format="json"
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self._login("User123!").status_code, 400)
+        self.assertEqual(self._login("NewPw123!").status_code, 200)
+
+    def test_failed_password_reset_keeps_the_sessions(self):
+        for name, password, expires_in in [
+            ("weak password", "1", timedelta(hours=1)),
+            ("expired link", "NewPw123!", -timedelta(minutes=1)),
+        ]:
+            with self.subTest(reason=name):
+                token = str(older_session(self.user))
+                give_reset_code(self.user, expires_in)
+                self.assertEqual(confirm_password_reset(self.user, password).status_code, 400)
+                self.assertEqual(self.refresh(token).status_code, 200)
+
+    def test_password_stays_if_the_sessions_cannot_be_ended(self):
+        give_reset_code(self.user)
+        with patch(
+            "accounts_app.api.views.revoke_all", side_effect=OperationalError
+        ), self.assertLogs("accounts_app.api.views", "ERROR"):
+            self.assertEqual(confirm_password_reset(self.user).status_code, 400)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password("User123!"))
+
     # --- CLEANUP ---
     def test_deleting_an_account_deletes_its_tokens(self):
         # The privacy page promises immediate deletion, revoked tokens included.
@@ -1671,6 +1786,71 @@ class RefreshDatabaseTests(TransactionTestCase):
             self.assertEqual(refresh.result(), 401)
             self.assertEqual(logout.result(), 200)
         self.assertEqual(OutstandingToken.objects.count(), 0)
+
+    def _run_during(self, target, request):
+        """
+        Patch a function so that another request arrives right before it runs. Return the
+        future of that request, which must wait for the running transaction.
+        """
+        module, name = target.rsplit(".", 1)
+        original = getattr(import_module(module), name)
+        pool = ThreadPoolExecutor(1)
+        self.addCleanup(pool.shutdown)
+        waiting = []
+
+        def send():
+            try:
+                return request()
+            finally:
+                connection.close()
+
+        def pause(*args):
+            if not waiting:
+                waiting.append(pool.submit(send))
+                time.sleep(1)
+                self.assertFalse(waiting[0].done())
+            return original(*args)
+
+        patcher = patch(target, pause)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return waiting
+
+    def _refresh(self, token):
+        client = APIClient()
+        client.cookies["refresh_token"] = token
+        return client.post("/api/token/refresh/")
+
+    def test_refresh_during_a_password_reset_is_rejected(self):
+        give_reset_code(self.user)
+        waiting = self._run_during(
+            "accounts_app.api.views.revoke_all", lambda: self._refresh(self.refresh_token)
+        )
+        self.assertEqual(confirm_password_reset(self.user).status_code, 200)
+        self.assertEqual(waiting[0].result().status_code, 401)
+
+    def test_login_with_the_old_password_during_a_reset_is_rejected(self):
+        give_reset_code(self.user)
+        waiting = self._run_during(
+            "accounts_app.api.views.revoke_all",
+            lambda: APIClient().post(
+                "/api/login/", {"email": "user@test.de", "password": "User123!"}, format="json"
+            ),
+        )
+        self.assertEqual(confirm_password_reset(self.user).status_code, 200)
+        self.assertEqual(waiting[0].result().status_code, 400)
+        self.assertFalse(OutstandingToken.objects.filter(blacklistedtoken=None).exists())
+
+    def test_password_reset_during_a_refresh_revokes_the_successor(self):
+        give_reset_code(self.user)
+        waiting = self._run_during(
+            "accounts_app.api.tokens._remember_successor",
+            lambda: confirm_password_reset(self.user),
+        )
+        successor = self._refresh(self.refresh_token).cookies["refresh_token"].value
+        self.assertEqual(waiting[0].result().status_code, 200)
+        self.assertEqual(self._refresh(successor).status_code, 401)
+        self.assertEqual(self._refresh(self.refresh_token).status_code, 401)
 
     def test_older_image_can_still_delete_accounts(self):
         # After a rollback Django does not know the token table, so only the database

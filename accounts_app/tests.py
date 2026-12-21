@@ -1829,6 +1829,18 @@ class RefreshDatabaseTests(TransactionTestCase):
         self.assertEqual(confirm_password_reset(self.user).status_code, 200)
         self.assertEqual(waiting[0].result().status_code, 401)
 
+    def test_login_with_the_old_password_during_a_reset_is_rejected(self):
+        give_reset_code(self.user)
+        waiting = self._run_during(
+            "accounts_app.api.views.revoke_all",
+            lambda: APIClient().post(
+                "/api/login/", {"email": "user@test.de", "password": "User123!"}, format="json"
+            ),
+        )
+        self.assertEqual(confirm_password_reset(self.user).status_code, 200)
+        self.assertEqual(waiting[0].result().status_code, 400)
+        self.assertFalse(OutstandingToken.objects.filter(blacklistedtoken=None).exists())
+
     def test_password_reset_during_a_refresh_revokes_the_successor(self):
         give_reset_code(self.user)
         waiting = self._run_during(

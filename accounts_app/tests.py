@@ -3,16 +3,21 @@ import os
 import shutil
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from io import StringIO
+from threading import Barrier
+from unittest import skipUnless
 from unittest.mock import patch
 from django.core import mail
 from django.core.management import call_command
 from django.conf import settings
 from django.core.cache import cache
-from django.test import override_settings
+from django.db import InterfaceError, OperationalError, connection, transaction
+from django.test import TransactionTestCase, override_settings
 from django.urls import reverse
 from rest_framework.test import APIClient, APITestCase
+from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 from rest_framework import status
 from accounts_app.models import CustomUser
@@ -20,9 +25,29 @@ from django.utils import timezone
 from django.contrib.auth.models import AnonymousUser
 from django.test import TestCase
 from accounts_app.api.tasks import deliver_activation_email, deliver_password_reset_email
+from accounts_app.api.tokens import issue
 from accounts_app.api.utils import is_admin
 from core.admin_login import AdminLoginThrottle
 from video_app.models import Video, VideoProgress, VideoResolution
+
+
+# The real cache backend: its errors differ from those of a mock.
+UNREACHABLE_REDIS = {
+    "default": {
+        "BACKEND": "django_redis.cache.RedisCache",
+        "LOCATION": "redis://127.0.0.1:1/0",
+        "OPTIONS": {"SOCKET_CONNECT_TIMEOUT": 0.2},
+    }
+}
+
+
+def older_session(user, **lifetime):
+    """
+    Refresh token of a session that started 25 minutes ago, when the access token runs out.
+    """
+    token = issue(user, **lifetime)
+    token.set_iat(at_time=timezone.now() - timedelta(minutes=25))
+    return token
 
 
 def run_mail_jobs_inline(test_case):
@@ -1389,35 +1414,269 @@ class RefreshInactiveAccountTests(APITestCase):
         self.assertNotIn("access_token", response.cookies)
 
 
-class RefreshWithoutRotationTests(APITestCase):
+class RefreshRotationTests(APITestCase):
     """
-    The refresh endpoint only issues a new access token. The refresh token itself is
-    neither replaced nor revoked: it stays valid until it expires.
+    Every refresh replaces the refresh token (VFX-45). The old one is revoked; only for a
+    short time it still leads to the same successor, so parallel tabs stay logged in.
     """
 
     def setUp(self):
         cache.clear()
+        self.addCleanup(cache.clear)
         self.user = CustomUser.objects.create_user(
             username="user", email="user@test.de", password="User123!", is_active=True
         )
-        self.refresh_token = str(RefreshToken.for_user(self.user))
+        self.refresh_token = str(older_session(self.user))
 
-    def refresh(self):
+    def refresh(self, token=None):
         client = APIClient()
-        client.cookies["refresh_token"] = self.refresh_token
+        client.cookies["refresh_token"] = token or self.refresh_token
         return client.post("/api/token/refresh/")
 
-    def test_refresh_sets_no_new_refresh_cookie(self):
-        response = self.refresh()
-        self.assertEqual(response.status_code, 200)
-        self.assertIn("access_token", response.cookies)
-        self.assertNotIn("refresh_token", response.cookies)
-
-    def test_refresh_token_can_be_used_again(self):
-        self.assertEqual(self.refresh().status_code, 200)
-        self.assertEqual(self.refresh().status_code, 200)
-
-    def test_new_access_token_is_accepted(self):
+    def logout(self, token):
         client = APIClient()
-        client.cookies["access_token"] = self.refresh().cookies["access_token"].value
+        client.cookies["refresh_token"] = token
+        return client.post("/api/logout/")
+
+    def test_refresh_sets_a_new_refresh_cookie(self):
+        cookie = self.refresh().cookies["refresh_token"]
+        self.assertNotEqual(cookie.value, self.refresh_token)
+        self.assertEqual(cookie["samesite"], "Strict")
+        self.assertTrue(cookie["secure"])
+        self.assertTrue(cookie["httponly"])
+
+    def test_new_tokens_are_accepted(self):
+        cookies = self.refresh().cookies
+        client = APIClient()
+        client.cookies["access_token"] = cookies["access_token"].value
         self.assertEqual(client.get("/api/me/").status_code, 200)
+        self.assertEqual(self.refresh(cookies["refresh_token"].value).status_code, 200)
+
+    def test_rotation_does_not_extend_the_session(self):
+        old = older_session(self.user, lifetime=timedelta(hours=1))
+        cookie = self.refresh(str(old)).cookies["refresh_token"]
+        self.assertEqual(RefreshToken(cookie.value)["exp"], old["exp"])
+        self.assertAlmostEqual(cookie["max-age"], 3600, delta=5)
+
+    def test_old_token_is_rejected_after_the_grace_period(self):
+        self.refresh()
+        # The cache entry expires after the grace period.
+        cache.clear()
+        response = self.refresh()
+        self.assertEqual(response.status_code, 401)
+        self.assertNotIn("access_token", response.cookies)
+
+    def test_second_tab_gets_the_same_successor(self):
+        first = self.refresh()
+        second = self.refresh()
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(
+            first.cookies["refresh_token"].value, second.cookies["refresh_token"].value
+        )
+
+    def test_fresh_token_is_kept(self):
+        # Otherwise a script could add rows to the token list with every request.
+        fresh = str(issue(self.user))
+        rows = OutstandingToken.objects.count()
+        response = self.refresh(fresh)
+        self.assertEqual(response.cookies["refresh_token"].value, fresh)
+        self.assertIn("access_token", response.cookies)
+        self.assertEqual(OutstandingToken.objects.count(), rows)
+        self.logout(fresh)
+        self.assertEqual(self.refresh(fresh).status_code, 401)
+
+    @override_settings(CACHES=UNREACHABLE_REDIS)
+    def test_refresh_and_logout_work_without_redis(self):
+        self.assertEqual(self.refresh().status_code, 200)
+        # Already replaced, so the logout looks for the successor in the cache.
+        response = self.logout(self.refresh_token)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.cookies["refresh_token"].value, "")
+
+    def test_database_holds_no_usable_token(self):
+        self.refresh()
+        self.client.post(
+            "/api/login/", {"email": "user@test.de", "password": "User123!"}, format="json"
+        )
+        active = OutstandingToken.objects.filter(blacklistedtoken=None)
+        self.assertEqual(active.count(), 2)
+        self.assertEqual(set(active.values_list("token", flat=True)), {""})
+
+    def test_demo_session_ends_with_the_demo(self):
+        start = self.client.post("/api/demo/", {}, format="json")
+        token = RefreshToken(start.cookies["refresh_token"].value)
+        lifetime = token["exp"] - timezone.now().timestamp()
+        self.assertAlmostEqual(lifetime, 2 * 60 * 60, delta=5)
+        token.set_iat(at_time=timezone.now() - timedelta(minutes=25))
+        renewed = self.refresh(str(token)).cookies["refresh_token"]
+        self.assertAlmostEqual(renewed["max-age"], 2 * 60 * 60, delta=5)
+
+    def test_token_from_before_the_blacklist_still_works(self):
+        # Sessions started before the deploy have no row in the token list.
+        OutstandingToken.objects.all().delete()
+        self.assertEqual(self.refresh().status_code, 200)
+
+    def test_expired_and_forged_tokens_are_rejected(self):
+        expired = RefreshToken.for_user(self.user)
+        expired.set_exp(lifetime=-timedelta(minutes=1))
+        header, payload, _ = self.refresh_token.split(".")
+        forged = f"{header}.{payload}.{'A' * 43}"
+        for name, token in [("expired", str(expired)), ("forged", forged), ("broken", "x")]:
+            with self.subTest(token=name):
+                self.assertEqual(self.refresh(token).status_code, 401)
+        self.assertEqual(BlacklistedToken.objects.count(), 0)
+
+    # --- LOGOUT ---
+    def test_logout_revokes_the_refresh_token(self):
+        self.assertEqual(self.logout(self.refresh_token).status_code, 200)
+        self.assertEqual(self.refresh().status_code, 401)
+
+    def test_logout_revokes_the_successor_of_a_parallel_refresh(self):
+        successor = self.refresh().cookies["refresh_token"].value
+        # The logout still carried the old cookie.
+        self.logout(self.refresh_token)
+        self.assertEqual(self.refresh(successor).status_code, 401)
+        self.assertEqual(self.refresh(self.refresh_token).status_code, 401)
+
+    def test_logout_after_a_refresh_closes_the_grace_period(self):
+        successor = self.refresh().cookies["refresh_token"].value
+        self.logout(successor)
+        self.assertEqual(self.refresh(self.refresh_token).status_code, 401)
+
+    def test_logout_without_a_valid_token_still_succeeds(self):
+        expired = RefreshToken.for_user(self.user)
+        expired.set_exp(lifetime=-timedelta(minutes=1))
+        for name, token in [("expired", str(expired)), ("broken", "not-a-token")]:
+            with self.subTest(token=name):
+                response = self.logout(token)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.cookies["refresh_token"].value, "")
+        with self.subTest(token="missing"):
+            self.assertEqual(APIClient().post("/api/logout/").status_code, 200)
+        with self.subTest(token="twice"):
+            self.logout(self.refresh_token)
+            self.assertEqual(self.logout(self.refresh_token).status_code, 200)
+
+    def test_logout_leaves_other_sessions_alone(self):
+        other = str(older_session(self.user))
+        self.logout(self.refresh_token)
+        self.assertEqual(self.refresh(other).status_code, 200)
+
+    def test_logout_clears_the_cookies_without_the_database(self):
+        for error in [OperationalError, InterfaceError]:
+            with self.subTest(error=error.__name__), patch(
+                "accounts_app.api.tokens._lock_account", side_effect=error
+            ), self.assertLogs("accounts_app.api.views", "ERROR"):
+                response = self.logout(self.refresh_token)
+                self.assertEqual(response.status_code, 200)
+                for name in ["access_token", "refresh_token"]:
+                    self.assertEqual(response.cookies[name].value, "")
+
+    def test_logout_after_account_deletion_stores_nothing(self):
+        self.user.delete()
+        self.assertEqual(self.logout(self.refresh_token).status_code, 200)
+        self.assertEqual(OutstandingToken.objects.count(), 0)
+
+    def test_revoking_a_token_from_before_the_deploy_stores_only_its_id(self):
+        OutstandingToken.objects.all().delete()
+        self.logout(self.refresh_token)
+        self.assertEqual(OutstandingToken.objects.get().token, "")
+        self.assertEqual(self.refresh().status_code, 401)
+
+    # --- CLEANUP ---
+    def test_deleting_an_account_deletes_its_tokens(self):
+        # The privacy page promises immediate deletion, revoked tokens included.
+        other = CustomUser.objects.create_user(
+            username="other", email="other@test.de", password="User123!", is_active=True
+        )
+        issue(other)
+        self.logout(self.refresh_token)
+        issue(self.user)
+        CustomUser.objects.filter(pk=self.user.pk).delete()
+        self.assertEqual(OutstandingToken.objects.get().user_id, other.pk)
+        self.assertEqual(BlacklistedToken.objects.count(), 0)
+
+    def test_cleanup_deletes_expired_tokens_even_if_a_demo_fails(self):
+        OutstandingToken.objects.update(expires_at=timezone.now() - timedelta(days=1))
+        with patch(
+            "accounts_app.management.commands.delete_expired_demos.CustomUser.objects.expired_demos"
+        ) as demos:
+            demos.return_value.delete.side_effect = OSError
+            with self.assertRaises(OSError):
+                call_command("delete_expired_demos", stdout=StringIO())
+        self.assertEqual(OutstandingToken.objects.count(), 0)
+
+    def test_cleanup_deletes_only_expired_tokens(self):
+        self.logout(self.refresh_token)
+        expired = OutstandingToken.objects.create(
+            user=self.user, jti="old", token="x", expires_at=timezone.now() - timedelta(days=1)
+        )
+        BlacklistedToken.objects.create(token=expired)
+        call_command("delete_expired_demos", stdout=StringIO())
+        self.assertFalse(OutstandingToken.objects.filter(pk=expired.pk).exists())
+        self.assertEqual(BlacklistedToken.objects.count(), 1)
+        self.assertEqual(self.refresh().status_code, 401)
+
+
+@skipUnless(connection.vendor == "postgresql", "needs real row locks and foreign keys")
+class RefreshDatabaseTests(TransactionTestCase):
+    """
+    Behaviour of the database itself: requests at the same moment and the older image.
+    """
+
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        self.user = CustomUser.objects.create_user(
+            username="user", email="user@test.de", password="User123!", is_active=True
+        )
+        self.refresh_token = str(older_session(self.user))
+
+    def test_parallel_refreshes_all_succeed_with_one_successor(self):
+        tabs = 6
+        barrier = Barrier(tabs)
+
+        def refresh(_):
+            try:
+                client = APIClient()
+                client.cookies["refresh_token"] = self.refresh_token
+                barrier.wait()
+                response = client.post("/api/token/refresh/")
+                return response.status_code, response.cookies["refresh_token"].value
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(tabs) as pool:
+            results = list(pool.map(refresh, range(tabs)))
+        self.assertEqual([code for code, _ in results], [200] * tabs)
+        self.assertEqual(len({token for _, token in results}), 1)
+
+    def test_requests_during_account_deletion_wait_and_store_nothing(self):
+        def send(path):
+            try:
+                client = APIClient()
+                client.cookies["refresh_token"] = self.refresh_token
+                return client.post(path).status_code
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(2) as pool:
+            with transaction.atomic():
+                self.user.delete()
+                refresh = pool.submit(send, "/api/token/refresh/")
+                logout = pool.submit(send, "/api/logout/")
+                # Both still see the account and must wait for this transaction.
+                time.sleep(1)
+                self.assertFalse(refresh.done() or logout.done())
+            self.assertEqual(refresh.result(), 401)
+            self.assertEqual(logout.result(), 200)
+        self.assertEqual(OutstandingToken.objects.count(), 0)
+
+    def test_older_image_can_still_delete_accounts(self):
+        # After a rollback Django does not know the token table, so only the database
+        # itself can detach the rows.
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "DELETE FROM accounts_app_customuser WHERE id = %s", [self.user.pk]
+            )
+        self.assertIsNone(OutstandingToken.objects.get().user_id)

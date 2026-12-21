@@ -1,0 +1,7 @@
+[lint]
+# Real errors (syntax, undefined names) and security rules (flake8-bandit).
+select = ["E9", "F63", "F7", "F82", "S"]
+
+[lint.per-file-ignores]
+# Test accounts use throwaway passwords and tokens.
+"**/tests.py" = ["S105", "S106", "S107"]

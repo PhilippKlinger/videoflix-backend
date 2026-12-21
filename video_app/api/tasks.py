@@ -94,7 +94,8 @@ def _run_thumbnail_attempt(command, output_path):
     An attempt succeeds only if ffmpeg exits 0 and leaves a non-empty file; some builds exit 0 without output.
     """
     try:
-        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Argument list without a shell; the paths are set by the server.
+        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # noqa: S603
     except subprocess.CalledProcessError as e:
         logger.info("ffmpeg exited with code %s while creating a thumbnail.", e.returncode)
         return False
@@ -189,7 +190,8 @@ def _run_hls_command(
     )
     try:
         # ffmpeg prints file names and metadata (titles, GPS); logs carry IDs only (VFX-31).
-        subprocess.run(
+        # Argument list without a shell; the paths are set by the server.
+        subprocess.run(  # noqa: S603
             command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout
         )
         rel_playlist_path = os.path.relpath(

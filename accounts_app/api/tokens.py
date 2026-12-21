@@ -8,12 +8,14 @@ from datetime import timedelta
 from django.core.cache import cache
 from django.db import transaction
 from django.utils import timezone
-from django_redis.exceptions import ConnectionInterrupted
+from redis.exceptions import RedisError
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.settings import api_settings
-from rest_framework_simplejwt.token_blacklist.models import OutstandingToken
+from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.utils import datetime_from_epoch
+
+from accounts_app.models import CustomUser
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +51,8 @@ def issue(user, lifetime=None):
 
 def renew(presented):
     """
-    Return the refresh token to go on with, or None if the presented one is revoked.
+    Return the refresh token to go on with, or None if the presented one is revoked
+    or its account is gone.
     It keeps the expiry, so a session ends 7 days after the login at the latest.
     """
     if timezone.now() - datetime_from_epoch(presented["iat"]) < MIN_AGE:
@@ -59,10 +62,11 @@ def renew(presented):
     successor.set_jti()
     successor.set_iat()
     with transaction.atomic():
-        # The unique row decides between parallel requests: only one creates it, the others
-        # wait for the commit and then find the successor in the cache.
-        _, revoked_now = presented.blacklist()
-        if revoked_now:
+        if not _lock_account(presented):
+            return None
+        # Only one of several parallel requests revokes the token, the others find the
+        # successor in the cache.
+        if _blacklist(presented):
             _record(successor)
             _remember_successor(presented, successor)
             return successor
@@ -73,22 +77,44 @@ def revoke(presented):
     """
     Revoke a presented token, and its successor if a parallel refresh has just replaced it.
     """
-    _, revoked_now = presented.blacklist()
-    if not revoked_now:
-        successor = _recent_successor(presented)
-        if successor:
-            successor.blacklist()
+    with transaction.atomic():
+        if _lock_account(presented) and not _blacklist(presented):
+            successor = _recent_successor(presented)
+            if successor:
+                _blacklist(successor)
+
+
+def _lock_account(token):
+    """
+    Return whether the account of a token exists, and lock it until the transaction ends.
+    Refresh, logout and account deletion take turns this way: a deletion neither fails on a
+    row added meanwhile nor leaves one behind.
+    """
+    accounts = CustomUser.objects.select_for_update().filter(pk=token[api_settings.USER_ID_CLAIM])
+    return accounts.first() is not None
 
 
 def _record(token):
     # Revoking needs only the id. The token itself stays out of the database and its backups.
-    OutstandingToken.objects.create(
-        user_id=token[api_settings.USER_ID_CLAIM],
+    row, _ = OutstandingToken.objects.get_or_create(
         jti=token[api_settings.JTI_CLAIM],
-        token="",
-        created_at=token.current_time,
-        expires_at=datetime_from_epoch(token["exp"]),
+        defaults={
+            "user_id": token[api_settings.USER_ID_CLAIM],
+            "token": "",
+            "created_at": token.current_time,
+            "expires_at": datetime_from_epoch(token["exp"]),
+        },
     )
+    return row
+
+
+def _blacklist(token):
+    """
+    Revoke a token and return whether it was still valid. Replaces blacklist() of the library,
+    which stores the whole token if it has no row yet (sessions from before the token list).
+    """
+    _, revoked_now = BlacklistedToken.objects.get_or_create(token=_record(token))
+    return revoked_now
 
 
 def _unless_revoked(token):
@@ -101,7 +127,7 @@ def _unless_revoked(token):
 def _remember_successor(presented, successor):
     try:
         cache.set(_successor_key(presented), str(successor), GRACE_PERIOD.total_seconds())
-    except ConnectionInterrupted:
+    except RedisError:
         # Only parallel requests need the entry; this one must not fail with the cache.
         logger.warning("Cache not reachable, refresh without grace period.")
 
@@ -109,7 +135,7 @@ def _remember_successor(presented, successor):
 def _recent_successor(presented):
     try:
         token = cache.get(_successor_key(presented))
-    except ConnectionInterrupted:
+    except RedisError:
         logger.warning("Cache not reachable, refresh without grace period.")
         return None
     return _unless_revoked(token) if token else None

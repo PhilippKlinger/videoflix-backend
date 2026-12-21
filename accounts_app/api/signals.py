@@ -15,4 +15,6 @@ def delete_refresh_tokens(sender, instance, **kwargs):
     Delete the token list of an account with it; the library would only detach the rows and
     keep them until they expire. Refreshing stays impossible, it needs an existing account.
     """
+    # Wait for a refresh or logout of this account, see tokens._lock_account().
+    CustomUser.objects.select_for_update().filter(pk=instance.pk).first()
     OutstandingToken.objects.filter(user=instance).delete()

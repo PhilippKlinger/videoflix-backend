@@ -405,7 +405,7 @@ class LogoutView(views.APIView):
             pass
         except DatabaseError:
             # Not revoked, but this browser must still lose its cookies.
-            logger.exception("Refresh token not revoked at logout, database not reachable.")
+            logger.exception("Refresh token not revoked at logout.")
         response = Response(
             {"detail": "Logged out successfully."}, status=status.HTTP_200_OK
         )

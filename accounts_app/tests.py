@@ -13,10 +13,9 @@ from django.core import mail
 from django.core.management import call_command
 from django.conf import settings
 from django.core.cache import cache
-from django.db import InterfaceError, OperationalError, connection
+from django.db import InterfaceError, OperationalError, connection, transaction
 from django.test import TransactionTestCase, override_settings
 from django.urls import reverse
-from django_redis.exceptions import ConnectionInterrupted
 from rest_framework.test import APIClient, APITestCase
 from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
@@ -30,6 +29,16 @@ from accounts_app.api.tokens import issue
 from accounts_app.api.utils import is_admin
 from core.admin_login import AdminLoginThrottle
 from video_app.models import Video, VideoProgress, VideoResolution
+
+
+# The real cache backend: its errors differ from those of a mock.
+UNREACHABLE_REDIS = {
+    "default": {
+        "BACKEND": "django_redis.cache.RedisCache",
+        "LOCATION": "redis://127.0.0.1:1/0",
+        "OPTIONS": {"SOCKET_CONNECT_TIMEOUT": 0.2},
+    }
+}
 
 
 def older_session(user, **lifetime):
@@ -1476,14 +1485,13 @@ class RefreshRotationTests(APITestCase):
         self.logout(fresh)
         self.assertEqual(self.refresh(fresh).status_code, 401)
 
-    def test_refresh_works_without_the_cache(self):
-        for method in ["set", "get"]:
-            with self.subTest(method=method), patch(
-                f"accounts_app.api.tokens.cache.{method}", side_effect=ConnectionInterrupted(None)
-            ):
-                token = str(older_session(self.user))
-                self.assertEqual(self.refresh(token).status_code, 200)
-                self.assertEqual(self.logout(token).status_code, 200)
+    @override_settings(CACHES=UNREACHABLE_REDIS)
+    def test_refresh_and_logout_work_without_redis(self):
+        self.assertEqual(self.refresh().status_code, 200)
+        # Already replaced, so the logout looks for the successor in the cache.
+        response = self.logout(self.refresh_token)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.cookies["refresh_token"].value, "")
 
     def test_database_holds_no_usable_token(self):
         self.refresh()
@@ -1557,12 +1565,23 @@ class RefreshRotationTests(APITestCase):
     def test_logout_clears_the_cookies_without_the_database(self):
         for error in [OperationalError, InterfaceError]:
             with self.subTest(error=error.__name__), patch(
-                "accounts_app.api.tokens.PresentedRefreshToken.blacklist", side_effect=error
+                "accounts_app.api.tokens._lock_account", side_effect=error
             ), self.assertLogs("accounts_app.api.views", "ERROR"):
                 response = self.logout(self.refresh_token)
                 self.assertEqual(response.status_code, 200)
                 for name in ["access_token", "refresh_token"]:
                     self.assertEqual(response.cookies[name].value, "")
+
+    def test_logout_after_account_deletion_stores_nothing(self):
+        self.user.delete()
+        self.assertEqual(self.logout(self.refresh_token).status_code, 200)
+        self.assertEqual(OutstandingToken.objects.count(), 0)
+
+    def test_revoking_a_token_from_before_the_deploy_stores_only_its_id(self):
+        OutstandingToken.objects.all().delete()
+        self.logout(self.refresh_token)
+        self.assertEqual(OutstandingToken.objects.get().token, "")
+        self.assertEqual(self.refresh().status_code, 401)
 
     # --- CLEANUP ---
     def test_deleting_an_account_deletes_its_tokens(self):
@@ -1631,6 +1650,27 @@ class RefreshDatabaseTests(TransactionTestCase):
             results = list(pool.map(refresh, range(tabs)))
         self.assertEqual([code for code, _ in results], [200] * tabs)
         self.assertEqual(len({token for _, token in results}), 1)
+
+    def test_requests_during_account_deletion_wait_and_store_nothing(self):
+        def send(path):
+            try:
+                client = APIClient()
+                client.cookies["refresh_token"] = self.refresh_token
+                return client.post(path).status_code
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(2) as pool:
+            with transaction.atomic():
+                self.user.delete()
+                refresh = pool.submit(send, "/api/token/refresh/")
+                logout = pool.submit(send, "/api/logout/")
+                # Both still see the account and must wait for this transaction.
+                time.sleep(1)
+                self.assertFalse(refresh.done() or logout.done())
+            self.assertEqual(refresh.result(), 401)
+            self.assertEqual(logout.result(), 200)
+        self.assertEqual(OutstandingToken.objects.count(), 0)
 
     def test_older_image_can_still_delete_accounts(self):
         # After a rollback Django does not know the token table, so only the database

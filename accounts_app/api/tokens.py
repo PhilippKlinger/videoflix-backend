@@ -84,11 +84,24 @@ def revoke(presented):
                 _blacklist(successor)
 
 
+def revoke_all(user):
+    """
+    Revoke every refresh token of an account, after a password reset. Call it in a transaction
+    that holds the lock on the account row, so no refresh adds a successor meanwhile.
+    Not covered: an access token stays valid for up to 25 minutes, and a session from before
+    the token list has no row until its first refresh.
+    """
+    active = OutstandingToken.objects.filter(
+        user=user, blacklistedtoken=None, expires_at__gt=timezone.now()
+    )
+    BlacklistedToken.objects.bulk_create([BlacklistedToken(token=row) for row in active])
+
+
 def _lock_account(token):
     """
     Return whether the account of a token exists, and lock it until the transaction ends.
-    Refresh, logout and account deletion take turns this way: a deletion neither fails on a
-    row added meanwhile nor leaves one behind.
+    Refresh, logout, password reset and account deletion take turns this way: a deletion
+    neither fails on a row added meanwhile nor leaves one behind.
     """
     accounts = CustomUser.objects.select_for_update().filter(pk=token[api_settings.USER_ID_CLAIM])
     return accounts.first() is not None

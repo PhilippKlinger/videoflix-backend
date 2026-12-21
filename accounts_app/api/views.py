@@ -13,7 +13,7 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework_simplejwt.exceptions import TokenError
 from django.contrib.auth.models import update_last_login
-from django.db import Error as DatabaseError
+from django.db import Error as DatabaseError, transaction
 from django.utils import timezone
 
 from accounts_app.models import DEMO_LIFETIME, MAX_ACTIVE_DEMOS, CustomUser
@@ -24,7 +24,7 @@ from .serializers import (
     PasswordResetSerializer,
 )
 from .tasks import queue_activation_email, queue_password_reset_email
-from .tokens import PresentedRefreshToken, issue, renew, revoke
+from .tokens import PresentedRefreshToken, issue, renew, revoke, revoke_all
 from .utils import (
     generate_activation_code,
     is_admin,
@@ -302,7 +302,9 @@ class PasswordResetRequestView(views.APIView):
 
 class PasswordResetConfirmView(views.APIView):
     """
-    API view to confirm password reset with UID and token.
+    API view to confirm password reset with UID and token. A successful reset ends every
+    session of the account: all refresh tokens are revoked. An access token that is already
+    issued stays valid for up to 25 minutes.
     """
 
     permission_classes = [AllowAny]
@@ -311,35 +313,41 @@ class PasswordResetConfirmView(views.APIView):
 
     def post(self, request, uid, token):
         try:
-            uid_decoded = base64.urlsafe_b64decode(uid.encode()).decode()
-            # Rollback leftover: rows of the old soft delete stay dead (see CustomUser.is_soft_deleted).
-            user = CustomUser.objects.get(
-                pk=uid_decoded, activation_code=token, is_active=True, is_soft_deleted=False
-            )
-            if (
-                not user.activation_code_expiry
-                or timezone.now() > user.activation_code_expiry
-            ):
-                return Response(
-                    {"detail": "Reset link expired."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
-            serializer = PasswordResetSerializer(data=request.data)
-            if serializer.is_valid():
-                user.set_password(serializer.validated_data["new_password"])
-                user.activation_code = None
-                user.activation_code_expiry = None
-                user.save()
-                return Response(
-                    {"detail": "Password reset successful."}, status=status.HTTP_200_OK
-                )
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+            return self._reset(request, uid, token)
         except Exception:
             return Response(
                 {"detail": "Invalid or expired reset link."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+    @transaction.atomic
+    def _reset(self, request, uid, token):
+        uid_decoded = base64.urlsafe_b64decode(uid.encode()).decode()
+        # Rollback leftover: rows of the old soft delete stay dead (see CustomUser.is_soft_deleted).
+        # Locks the account like refresh and logout, see tokens.revoke_all().
+        user = CustomUser.objects.select_for_update().get(
+            pk=uid_decoded, activation_code=token, is_active=True, is_soft_deleted=False
+        )
+        if (
+            not user.activation_code_expiry
+            or timezone.now() > user.activation_code_expiry
+        ):
+            return Response(
+                {"detail": "Reset link expired."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = PasswordResetSerializer(data=request.data)
+        if serializer.is_valid():
+            user.set_password(serializer.validated_data["new_password"])
+            user.activation_code = None
+            user.activation_code_expiry = None
+            user.save()
+            revoke_all(user)
+            return Response(
+                {"detail": "Password reset successful."}, status=status.HTTP_200_OK
+            )
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
 class DeleteAccountView(views.APIView):

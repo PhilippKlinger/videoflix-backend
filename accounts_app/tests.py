@@ -13,7 +13,7 @@ from django.core import mail
 from django.core.management import call_command
 from django.conf import settings
 from django.core.cache import cache
-from django.db import connection
+from django.db import InterfaceError, OperationalError, connection
 from django.test import TransactionTestCase, override_settings
 from django.urls import reverse
 from django_redis.exceptions import ConnectionInterrupted
@@ -1554,7 +1554,39 @@ class RefreshRotationTests(APITestCase):
         self.logout(self.refresh_token)
         self.assertEqual(self.refresh(other).status_code, 200)
 
+    def test_logout_clears_the_cookies_without_the_database(self):
+        for error in [OperationalError, InterfaceError]:
+            with self.subTest(error=error.__name__), patch(
+                "accounts_app.api.tokens.PresentedRefreshToken.blacklist", side_effect=error
+            ), self.assertLogs("accounts_app.api.views", "ERROR"):
+                response = self.logout(self.refresh_token)
+                self.assertEqual(response.status_code, 200)
+                for name in ["access_token", "refresh_token"]:
+                    self.assertEqual(response.cookies[name].value, "")
+
     # --- CLEANUP ---
+    def test_deleting_an_account_deletes_its_tokens(self):
+        # The privacy page promises immediate deletion, revoked tokens included.
+        other = CustomUser.objects.create_user(
+            username="other", email="other@test.de", password="User123!", is_active=True
+        )
+        issue(other)
+        self.logout(self.refresh_token)
+        issue(self.user)
+        CustomUser.objects.filter(pk=self.user.pk).delete()
+        self.assertEqual(OutstandingToken.objects.get().user_id, other.pk)
+        self.assertEqual(BlacklistedToken.objects.count(), 0)
+
+    def test_cleanup_deletes_expired_tokens_even_if_a_demo_fails(self):
+        OutstandingToken.objects.update(expires_at=timezone.now() - timedelta(days=1))
+        with patch(
+            "accounts_app.management.commands.delete_expired_demos.CustomUser.objects.expired_demos"
+        ) as demos:
+            demos.return_value.delete.side_effect = OSError
+            with self.assertRaises(OSError):
+                call_command("delete_expired_demos", stdout=StringIO())
+        self.assertEqual(OutstandingToken.objects.count(), 0)
+
     def test_cleanup_deletes_only_expired_tokens(self):
         self.logout(self.refresh_token)
         expired = OutstandingToken.objects.create(

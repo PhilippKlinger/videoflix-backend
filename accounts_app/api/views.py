@@ -3,6 +3,7 @@ Views for authentication, account activation, password reset, and account manage
 """
 
 import base64
+import logging
 import secrets
 from rest_framework import views, status
 from rest_framework.exceptions import UnsupportedMediaType
@@ -12,6 +13,7 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework_simplejwt.exceptions import TokenError
 from django.contrib.auth.models import update_last_login
+from django.db import Error as DatabaseError
 from django.utils import timezone
 
 from accounts_app.models import DEMO_LIFETIME, MAX_ACTIVE_DEMOS, CustomUser
@@ -29,6 +31,8 @@ from .utils import (
     set_jwt_cookie,
 )
 from django.middleware.csrf import get_token
+
+logger = logging.getLogger(__name__)
 
 
 class RegisterUserView(views.APIView):
@@ -399,6 +403,9 @@ class LogoutView(views.APIView):
         except TokenError:
             # Missing, broken or expired: nothing to revoke, the logout still succeeds.
             pass
+        except DatabaseError:
+            # Not revoked, but this browser must still lose its cookies.
+            logger.exception("Refresh token not revoked at logout, database not reachable.")
         response = Response(
             {"detail": "Logged out successfully."}, status=status.HTTP_200_OK
         )

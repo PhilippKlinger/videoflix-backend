@@ -18,6 +18,9 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         expired = CustomUser.objects.expired_demos()
         count = expired.count()
-        expired.delete()
-        self.stdout.write(f"Deleted {count} expired demo account(s).")
-        call_command("flushexpiredtokens")
+        try:
+            expired.delete()
+            self.stdout.write(f"Deleted {count} expired demo account(s).")
+        finally:
+            # A demo that cannot be deleted must not keep the token list growing.
+            call_command("flushexpiredtokens")

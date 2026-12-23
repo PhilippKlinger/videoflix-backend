@@ -81,6 +81,9 @@ jobs:
         uses: pypa/gh-action-pip-audit@1220774d901786e6f652ae159f7b6bc8fea6d266 # v1.1.0
         with:
           inputs: requirements.txt requirements-dev.txt
+          # Pillow, crash in ImageMath: the app never uses ImageMath, and 13.0.0 has no fix yet.
+          # Remove this line with the next Pillow release.
+          ignore-vulns: CVE-2026-137940
 
   workflow-lint:
     name: Workflow lint (zizmor)

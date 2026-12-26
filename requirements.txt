@@ -20,7 +20,7 @@ python-dateutil==2.9.0.post0
 python-dotenv==1.2.4
 pytz==2026.5
 PyYAML==6.0.3
-redis==6.4.0
+redis==8.2.0
 rq==2.12.0
 six==1.17.0
 sqlparse==0.6.1
